@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
-# Assemble, ad-hoc sign, and install /Applications/FilmCraft.app from target/release/filmcraft.
+# Assemble, ad-hoc sign, and atomically install /Applications/FilmCraft.app from target/release/filmcraft.
 # Registers `.fcproj` document associations with macOS Launch Services.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CRAFT_FONTS_DIR="${CRAFT_FONTS_DIR:-${HOME}/projects/craft-fonts}"
 INSTALL_APP="${INSTALL_APP:-/Applications/FilmCraft.app}"
+INSTALL_APP="${INSTALL_APP%/}"
 BIN="$REPO_DIR/target/release/filmcraft"
+
+case "$INSTALL_APP" in
+  /*/*.app) ;;
+  *)
+    echo "error: INSTALL_APP must be an absolute *.app path (e.g. /Applications/FilmCraft.app), got '$INSTALL_APP'" >&2
+    exit 1
+    ;;
+esac
 
 if [ ! -x "$BIN" ]; then
   echo "error: release binary not found at $BIN (build first)" >&2
@@ -25,9 +34,15 @@ SHORT_VERSION="${VERSION%%-*}"
 BUILD_SHA="$(git -C "$REPO_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-APP="$STAGE/FilmCraft.app"
+APP_PARENT="$(dirname "$INSTALL_APP")"
+TMP_DEST="$APP_PARENT/.FilmCraft.app.new.$$"
+BACKUP="$APP_PARENT/.FilmCraft.app.prev.$$"
+cleanup() {
+  rm -rf "$STAGE" "$TMP_DEST"
+}
+trap cleanup EXIT
 
+APP="$STAGE/FilmCraft.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/FilmCraft"
 chmod 755 "$APP/Contents/MacOS/FilmCraft"
@@ -56,13 +71,21 @@ codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" "$APP/
 codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"
 
-# Install into /Applications cleanly
-APP_PARENT="$(dirname "$INSTALL_APP")"
-TMP_DEST="$APP_PARENT/.FilmCraft.app.new.$$"
-rm -rf "$TMP_DEST"
+# Atomic swap with rollback backup
+rm -rf "$TMP_DEST" "$BACKUP"
 ditto "$APP" "$TMP_DEST"
-rm -rf "$INSTALL_APP"
-mv "$TMP_DEST" "$INSTALL_APP"
+if [ -e "$INSTALL_APP" ]; then
+  mv "$INSTALL_APP" "$BACKUP"
+fi
+if ! mv "$TMP_DEST" "$INSTALL_APP"; then
+  if [ -e "$BACKUP" ]; then
+    mv "$BACKUP" "$INSTALL_APP" || true
+  fi
+  echo "error: failed to move staged app into $INSTALL_APP (restored previous bundle)" >&2
+  exit 1
+fi
+rm -rf "$BACKUP"
+codesign --verify --strict --deep "$INSTALL_APP"
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [ -x "$LSREGISTER" ]; then

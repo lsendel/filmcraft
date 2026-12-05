@@ -218,11 +218,22 @@ pub fn build_motion_graphic(
     brand: &str,
     preset: &str,
 ) -> Result<ToolCallSpec, String> {
+    if !MOTION_TEMPLATES.contains(&template) {
+        return Err(format!("Unknown motion template '{template}'"));
+    }
     let t = title.trim();
-    if t.is_empty() {
-        return Err("Enter a title for EffectCraft motion graphic".into());
+    if t.is_empty() || t.chars().count() > 120 {
+        return Err("Title must be 1 to 120 characters".into());
+    }
+    let sub = subtitle.trim();
+    if sub.chars().count() > 160 {
+        return Err("Subtitle must be at most 160 characters".into());
     }
     let out = validate_rel_path(output, "Motion graphic output")?;
+    let lower = out.to_ascii_lowercase();
+    if !(lower.ends_with(".mov") || lower.ends_with(".webm")) {
+        return Err("Motion graphic output must end in .mov or .webm".into());
+    }
     let mut args = json!({
         "template": template,
         "title": t,
@@ -230,8 +241,8 @@ pub fn build_motion_graphic(
         "brand": brand,
         "preset": preset,
     });
-    if !subtitle.trim().is_empty() {
-        args["subtitle"] = json!(subtitle.trim());
+    if !sub.is_empty() {
+        args["subtitle"] = json!(sub);
     }
     Ok(ToolCallSpec {
         tool: "render_motion_graphic".into(),
