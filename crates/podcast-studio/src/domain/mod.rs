@@ -307,13 +307,15 @@ pub fn build_publish_dry_run(
     if c.is_empty() {
         return Err("Enter a post caption".into());
     }
+    let title: String = c.lines().next().unwrap_or(c).chars().take(70).collect();
     Ok(ToolCallSpec {
         tool: "publish_post".into(),
         arguments: json!({
             "path": m,
             "preset": preset,
-            "caption": c,
-            "channels": [channel.trim()],
+            "platform": channel.trim(),
+            "title": title,
+            "content": c,
             "dry_run": true,
         }),
         label: format!("Publish Dry-Run ({channel})"),
@@ -354,5 +356,10 @@ mod tests {
         let s = build_coordinate_shot("shot_01", "3d_toon", "families_care", "youtube_shorts", 30, "").unwrap();
         assert_eq!(s.tool, "coordinate_shot");
         assert_eq!(s.arguments["workflow"], "3d_toon");
+
+        let p = build_publish_dry_run("exports/short.mp4", "Senior care tips", "youtube", "youtube_shorts").unwrap();
+        assert_eq!(p.arguments["platform"], "youtube");
+        assert_eq!(p.arguments["content"], "Senior care tips");
+        assert_eq!(p.arguments["title"], "Senior care tips");
     }
 }
