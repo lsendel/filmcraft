@@ -91,6 +91,12 @@ pub const SHOT_WORKFLOWS: [&str; 5] = [
     "3d_to_ai_video",
     "manipulate_video",
 ];
+pub const MOTION_TEMPLATES: [&str; 4] = [
+    "lower_third",
+    "title_card",
+    "callout_badge",
+    "chapter_bumper",
+];
 
 /// Validate a relative output file path (no `..` segment, non-empty, no control chars or drive prefixes).
 pub fn validate_rel_path(path: &str, field: &str) -> Result<String, String> {
@@ -201,6 +207,36 @@ pub fn build_auto_reframe(input: &str, output: &str, preset: &str) -> Result<Too
         tool: "auto_reframe".into(),
         arguments: json!({ "path": src, "output": dst, "preset": preset }),
         label: format!("Auto Reframe ({preset}) -> {dst}"),
+    })
+}
+
+pub fn build_motion_graphic(
+    template: &str,
+    title: &str,
+    subtitle: &str,
+    output: &str,
+    brand: &str,
+    preset: &str,
+) -> Result<ToolCallSpec, String> {
+    let t = title.trim();
+    if t.is_empty() {
+        return Err("Enter a title for EffectCraft motion graphic".into());
+    }
+    let out = validate_rel_path(output, "Motion graphic output")?;
+    let mut args = json!({
+        "template": template,
+        "title": t,
+        "output": out,
+        "brand": brand,
+        "preset": preset,
+    });
+    if !subtitle.trim().is_empty() {
+        args["subtitle"] = json!(subtitle.trim());
+    }
+    Ok(ToolCallSpec {
+        tool: "render_motion_graphic".into(),
+        arguments: args,
+        label: format!("EffectCraft ({template}) -> {out}"),
     })
 }
 

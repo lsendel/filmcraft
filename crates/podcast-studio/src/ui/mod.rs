@@ -2,9 +2,9 @@
 
 use crate::application::{StudioController, StudioUiAction};
 use crate::domain::{
-    BRAND_PRESETS, JobStatus, PLATFORM_PRESETS, SHOT_WORKFLOWS, StudioTab,
+    BRAND_PRESETS, JobStatus, MOTION_TEMPLATES, PLATFORM_PRESETS, SHOT_WORKFLOWS, StudioTab,
     build_auto_reframe, build_caption_overlay_prores, build_character_pack,
-    build_coordinate_shot, build_denoise_voice, build_generate_music,
+    build_coordinate_shot, build_denoise_voice, build_generate_music, build_motion_graphic,
     build_publish_dry_run, build_research_brief, build_tts_gemini,
 };
 
@@ -226,6 +226,42 @@ fn show_visuals_tab(ui: &mut egui::Ui, ctrl: &mut StudioController) {
     });
     if ui.button("Run Auto Reframe").clicked() {
         let spec = build_auto_reframe(&ctrl.reframe_input, &ctrl.reframe_output, &ctrl.preset);
+        ctrl.dispatch(spec);
+    }
+
+    ui.separator();
+    ui.strong("EffectCraft Motion Graphic (ProRes 4444 RGBA)");
+    ui.horizontal(|ui| {
+        ui.label("Template:");
+        egui::ComboBox::from_id_salt("podcastStudio.mgTemplate")
+            .selected_text(&ctrl.mg_template)
+            .show_ui(ui, |ui| {
+                for tpl in MOTION_TEMPLATES {
+                    ui.selectable_value(&mut ctrl.mg_template, tpl.to_string(), tpl);
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Title:");
+        ui.text_edit_singleline(&mut ctrl.mg_title);
+    });
+    ui.horizontal(|ui| {
+        ui.label("Subtitle:");
+        ui.text_edit_singleline(&mut ctrl.mg_subtitle);
+    });
+    ui.horizontal(|ui| {
+        ui.label("Out (.mov):");
+        ui.text_edit_singleline(&mut ctrl.mg_output);
+    });
+    if ui.button("Render EffectCraft Graphic (ProRes 4444)").clicked() {
+        let spec = build_motion_graphic(
+            &ctrl.mg_template,
+            &ctrl.mg_title,
+            &ctrl.mg_subtitle,
+            &ctrl.mg_output,
+            &ctrl.brand,
+            &ctrl.preset,
+        );
         ctrl.dispatch(spec);
     }
 }

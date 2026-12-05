@@ -107,4 +107,8 @@ for bin in filmcraft filmcraft-cli; do
   ln -s "$src" "$tmp_link"
   mv -f "$tmp_link" "$INSTALL_BIN_DIR/$bin"
 done
+
+if [ -x "$REPO_DIR/scripts/install-macos-app.sh" ]; then
+  CRAFT_FONTS_DIR="$CRAFT_FONTS_DIR" "$REPO_DIR/scripts/install-macos-app.sh"
+fi
 echo "==> Done. Linked filmcraft and filmcraft-cli in $INSTALL_BIN_DIR"
