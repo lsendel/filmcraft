@@ -296,7 +296,12 @@ pub fn build_coordinate_shot(
     })
 }
 
-pub fn build_publish_dry_run(media: &str, caption: &str, channel: &str) -> Result<ToolCallSpec, String> {
+pub fn build_publish_dry_run(
+    media: &str,
+    caption: &str,
+    channel: &str,
+    preset: &str,
+) -> Result<ToolCallSpec, String> {
     let m = validate_rel_path(media, "Media path")?;
     let c = caption.trim();
     if c.is_empty() {
@@ -305,7 +310,8 @@ pub fn build_publish_dry_run(media: &str, caption: &str, channel: &str) -> Resul
     Ok(ToolCallSpec {
         tool: "publish_post".into(),
         arguments: json!({
-            "media_path": m,
+            "path": m,
+            "preset": preset,
             "caption": c,
             "channels": [channel.trim()],
             "dry_run": true,

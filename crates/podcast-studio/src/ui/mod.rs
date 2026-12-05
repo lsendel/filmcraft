@@ -326,7 +326,7 @@ fn show_export_tab(ui: &mut egui::Ui, ctrl: &mut StudioController) {
     ui.label("Caption:");
     ui.text_edit_multiline(&mut ctrl.publish_caption);
     if ui.button("Preview Publish (Dry-Run)").clicked() {
-        let spec = build_publish_dry_run(&ctrl.publish_media, &ctrl.publish_caption, &ctrl.publish_channel);
+        let spec = build_publish_dry_run(&ctrl.publish_media, &ctrl.publish_caption, &ctrl.publish_channel, &ctrl.preset);
         ctrl.dispatch(spec);
     }
 }
