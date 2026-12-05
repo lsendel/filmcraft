@@ -3491,6 +3491,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filmcraft-podcast-studio"
+version = "0.21.0"
+dependencies = [
+ "egui",
+ "plist",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "filmcraft-project"
 version = "0.21.0"
 dependencies = [
@@ -3638,6 +3648,7 @@ dependencies = [
  "filmcraft-interchange",
  "filmcraft-media",
  "filmcraft-platform",
+ "filmcraft-podcast-studio",
  "filmcraft-project",
  "filmcraft-render",
  "filmcraft-scopes",

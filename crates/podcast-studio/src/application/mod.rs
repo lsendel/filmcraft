@@ -1,0 +1,309 @@
+//! Application layer: `StudioController` holding panel draft fields, job queue,
+//! and non-blocking background dispatch so egui frame rendering never stalls on I/O.
+
+use crate::domain::{JobRecord, JobStatus, ServiceHealth, StudioTab, ToolCallSpec, extract_output_path};
+use crate::ports::StudioBackend;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StudioUiAction {
+    /// Ask FilmCraft to import a generated media file into the active project bin.
+    ImportMedia(String),
+    /// Show a brief status message in FilmCraft's status bar.
+    Status(String),
+}
+
+enum WorkerEvent {
+    Health(ServiceHealth),
+    JobFinished {
+        id: u64,
+        result: Result<serde_json::Value, String>,
+    },
+}
+
+pub struct StudioController {
+    pub active_tab: StudioTab,
+    pub brand: String,
+    pub preset: String,
+
+    // Tab 1: Research & Beats
+    pub research_topic: String,
+
+    // Tab 2: AI Audio
+    pub music_prompt: String,
+    pub music_output: String,
+    pub music_clip_only: bool,
+    pub denoise_input: String,
+    pub denoise_output: String,
+    pub tts_text: String,
+    pub tts_voice: String,
+    pub tts_style: String,
+    pub tts_output: String,
+
+    // Tab 3: Visuals & Reframe
+    pub caption_transcript: String,
+    pub caption_output: String,
+    pub caption_style: String,
+    pub reframe_input: String,
+    pub reframe_output: String,
+
+    // Tab 4: Cartoon & 3D Shot Director
+    pub char_id: String,
+    pub char_desc: String,
+    pub shot_id: String,
+    pub shot_workflow: String,
+    pub shot_frames: u32,
+    pub shot_prompt: String,
+
+    // Tab 5: Export & Publish
+    pub publish_media: String,
+    pub publish_caption: String,
+    pub publish_channel: String,
+
+    pub health: ServiceHealth,
+    pub last_error: Option<String>,
+    pub jobs: Vec<JobRecord>,
+    next_job_id: u64,
+    health_checked: bool,
+
+    backend: Arc<dyn StudioBackend>,
+    tx: Sender<WorkerEvent>,
+    rx: Receiver<WorkerEvent>,
+}
+
+impl std::fmt::Debug for StudioController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StudioController")
+            .field("active_tab", &self.active_tab)
+            .field("brand", &self.brand)
+            .field("preset", &self.preset)
+            .field("health", &self.health)
+            .field("jobs_len", &self.jobs.len())
+            .finish()
+    }
+}
+
+impl Clone for StudioController {
+    fn clone(&self) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            active_tab: self.active_tab,
+            brand: self.brand.clone(),
+            preset: self.preset.clone(),
+            research_topic: self.research_topic.clone(),
+            music_prompt: self.music_prompt.clone(),
+            music_output: self.music_output.clone(),
+            music_clip_only: self.music_clip_only,
+            denoise_input: self.denoise_input.clone(),
+            denoise_output: self.denoise_output.clone(),
+            tts_text: self.tts_text.clone(),
+            tts_voice: self.tts_voice.clone(),
+            tts_style: self.tts_style.clone(),
+            tts_output: self.tts_output.clone(),
+            caption_transcript: self.caption_transcript.clone(),
+            caption_output: self.caption_output.clone(),
+            caption_style: self.caption_style.clone(),
+            reframe_input: self.reframe_input.clone(),
+            reframe_output: self.reframe_output.clone(),
+            char_id: self.char_id.clone(),
+            char_desc: self.char_desc.clone(),
+            shot_id: self.shot_id.clone(),
+            shot_workflow: self.shot_workflow.clone(),
+            shot_frames: self.shot_frames,
+            shot_prompt: self.shot_prompt.clone(),
+            publish_media: self.publish_media.clone(),
+            publish_caption: self.publish_caption.clone(),
+            publish_channel: self.publish_channel.clone(),
+            health: self.health,
+            last_error: self.last_error.clone(),
+            jobs: self.jobs.clone(),
+            next_job_id: self.next_job_id,
+            health_checked: false,
+            backend: Arc::clone(&self.backend),
+            tx,
+            rx,
+        }
+    }
+}
+
+impl Default for StudioController {
+    fn default() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let backend: Arc<dyn StudioBackend> = Arc::new(crate::adapters::LoopbackMcpBackend::new());
+        #[cfg(target_arch = "wasm32")]
+        let backend: Arc<dyn StudioBackend> = Arc::new(crate::ports::NoopWebBackend);
+
+        Self::with_backend(backend)
+    }
+}
+
+impl StudioController {
+    pub fn with_backend(backend: Arc<dyn StudioBackend>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            active_tab: StudioTab::ResearchBeats,
+            brand: "families_care".into(),
+            preset: "youtube_shorts".into(),
+            research_topic: String::new(),
+            music_prompt: "Warm acoustic lo-fi podcast intro, 96 BPM, gentle guitar".into(),
+            music_output: "audio/intro_music.wav".into(),
+            music_clip_only: true,
+            denoise_input: "raw/host.wav".into(),
+            denoise_output: "audio/host_clean.wav".into(),
+            tts_text: String::new(),
+            tts_voice: "Kore".into(),
+            tts_style: "warm conversational podcast host".into(),
+            tts_output: "audio/host_tts.wav".into(),
+            caption_transcript: "raw/host.wav.transcript.json".into(),
+            caption_output: "overlays/captions_4444.mov".into(),
+            caption_style: "pop".into(),
+            reframe_input: "raw/episode.mp4".into(),
+            reframe_output: "exports/short_9x16.mp4".into(),
+            char_id: "studio_mascot".into(),
+            char_desc: "Friendly cartoon owl host wearing studio headphones".into(),
+            shot_id: "shot_01".into(),
+            shot_workflow: "3d_toon".into(),
+            shot_frames: 60,
+            shot_prompt: String::new(),
+            publish_media: "exports/short_9x16.mp4".into(),
+            publish_caption: String::new(),
+            publish_channel: "youtube".into(),
+            health: ServiceHealth::default(),
+            last_error: None,
+            jobs: Vec::new(),
+            next_job_id: 1,
+            health_checked: false,
+            backend,
+            tx,
+            rx,
+        }
+    }
+
+    /// Drain completed background events; call once per frame from `ui::show`.
+    pub fn poll_events(&mut self) -> Vec<StudioUiAction> {
+        let mut actions = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                WorkerEvent::Health(h) => {
+                    self.health = h;
+                }
+                WorkerEvent::JobFinished { id, result } => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                        match result {
+                            Ok(val) => {
+                                job.status = JobStatus::Succeeded;
+                                job.output_path = extract_output_path(&val);
+                                job.detail = serde_json::to_string_pretty(&val)
+                                    .unwrap_or_else(|_| "ok".into());
+                                actions.push(StudioUiAction::Status(format!(
+                                    "Podcast Studio: {} finished",
+                                    job.summary
+                                )));
+                            }
+                            Err(e) => {
+                                job.status = JobStatus::Failed;
+                                job.detail = e.clone();
+                                self.last_error = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        actions
+    }
+
+    pub fn ensure_initial_health_check(&mut self) {
+        if !self.health_checked {
+            self.health_checked = true;
+            self.refresh_health();
+        }
+    }
+
+    pub fn refresh_health(&self) {
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = std::thread::Builder::new()
+                .name("podcast-studio-health".into())
+                .spawn(move || {
+                    let h = backend.check_health();
+                    let _ = tx.send(WorkerEvent::Health(h));
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tx.send(WorkerEvent::Health(backend.check_health()));
+        }
+    }
+
+    pub fn dispatch(&mut self, spec: Result<ToolCallSpec, String>) {
+        let spec = match spec {
+            Ok(s) => s,
+            Err(e) => {
+                self.last_error = Some(e);
+                return;
+            }
+        };
+        self.last_error = None;
+        let id = self.next_job_id;
+        self.next_job_id = self.next_job_id.saturating_add(1);
+        self.jobs.insert(
+            0,
+            JobRecord {
+                id,
+                tool: spec.tool.clone(),
+                summary: spec.label.clone(),
+                status: JobStatus::Running,
+                output_path: None,
+                detail: "Running...".into(),
+            },
+        );
+        if self.jobs.len() > 40 {
+            self.jobs.truncate(40);
+        }
+
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = std::thread::Builder::new()
+                .name(format!("podcast-studio-job-{id}"))
+                .spawn(move || {
+                    let result = backend.call_tool(&spec);
+                    let _ = tx.send(WorkerEvent::JobFinished { id, result });
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let result = backend.call_tool(&spec);
+            let _ = tx.send(WorkerEvent::JobFinished { id, result });
+        }
+    }
+
+    /// Resolve a relative media path to a full path on disk for FilmCraft `file.import`.
+    pub fn resolve_import_path(&self, rel: &str) -> String {
+        if let Some(dir) = self.backend.media_dir() {
+            let trimmed = dir.trim_end_matches('/');
+            format!("{trimmed}/{rel}")
+        } else {
+            rel.to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::NoopWebBackend;
+
+    #[test]
+    fn controller_records_validation_errors_without_panicking() {
+        let mut c = StudioController::with_backend(Arc::new(NoopWebBackend));
+        c.dispatch(crate::domain::build_research_brief("", "families_care"));
+        assert!(c.last_error.is_some());
+        assert!(c.jobs.is_empty());
+    }
+}

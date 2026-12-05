@@ -519,6 +519,8 @@ pub struct UiState {
     /// Text to Speech panel: the script and voice settings being written or edited.
     #[serde(default)]
     pub tts: crate::panels::tts::TtsDraft,
+    #[serde(skip)] // [podcast-studio seam]
+    pub podcast_studio: filmcraft_podcast_studio::StudioController,
     /// Export mode: settings, preset, destination, range, the Preset Manager and Quick Export.
     #[serde(default)]
     pub export: crate::panels::export_mode::ExportUi,
@@ -1058,6 +1060,7 @@ impl Default for UiState {
             keyframe_selection: Vec::new(),
             essential_sound_tab: "Edit".into(),
             tts: Default::default(),
+            podcast_studio: Default::default(), // [podcast-studio seam]
             export: Default::default(),
             text_tab: captions_tab(),
             script: Default::default(),

@@ -71,6 +71,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("engine", 4),
     ("platform", 5),
     ("ui-egui", 5),
+    ("podcast-studio", 5), // [podcast-studio seam]
     ("automation", 5),
     ("filmcraft", 6),
     ("cli", 6),
@@ -94,6 +95,7 @@ const SAME_LAYER: &[(&str, &str)] = &[
     ("gpu", "render"),
     ("cli", "filmcraft"),
     ("tts", "tts-text"),
+    ("ui-egui", "podcast-studio"), // [podcast-studio seam]
 ];
 
 /// Crates that must not appear below L5 (UI toolkits, windowing, OS audio/menus).

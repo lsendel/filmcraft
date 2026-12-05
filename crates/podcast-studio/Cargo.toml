@@ -1,0 +1,18 @@
+[package]
+name = "filmcraft-podcast-studio"
+description = "Isolated Layer-5 DDD panel for AI & Podcast Studio inside FilmCraft (upstream-update-safe)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+egui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+plist = "1"

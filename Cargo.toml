@@ -47,6 +47,7 @@ filmcraft-ui-egui = { path = "crates/ui-egui" }
 filmcraft-automation = { path = "crates/automation" }
 filmcraft-platform = { path = "crates/platform" }
 filmcraft-testkit = { path = "crates/testkit" }
+filmcraft-podcast-studio = { path = "crates/podcast-studio" } # [podcast-studio seam]
 
 # foundation
 thiserror = "2"

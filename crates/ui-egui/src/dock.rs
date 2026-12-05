@@ -43,10 +43,11 @@ pub enum PanelKind {
     ReferenceMonitor,
     Timecode,
     ProjectNotes,
+    PodcastStudio, // [podcast-studio seam]
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 29] = [
+    pub const ALL: [PanelKind; 30] = [ // [podcast-studio seam]
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -76,6 +77,7 @@ impl PanelKind {
         PanelKind::ReferenceMonitor,
         PanelKind::Timecode,
         PanelKind::ProjectNotes,
+        PanelKind::PodcastStudio, // [podcast-studio seam]
     ];
     pub fn title(self) -> &'static str {
         display_name(self.context_name())
@@ -112,6 +114,7 @@ impl PanelKind {
             PanelKind::ReferenceMonitor => "Reference Monitor",
             PanelKind::Timecode => "Timecode",
             PanelKind::ProjectNotes => "Project Notes",
+            PanelKind::PodcastStudio => "AI & Podcast Studio", // [podcast-studio seam]
         }
     }
     pub fn id(self) -> String {
@@ -124,6 +127,9 @@ impl PanelKind {
         }
         if n == "videoscopes" || n == "lumetriscopes" {
             return Some(PanelKind::LumetriScopes);
+        }
+        if n == "aipodcaststudio" || n == "ai&podcaststudio" { // [podcast-studio seam]
+            return Some(PanelKind::PodcastStudio);
         }
         Self::ALL.iter().copied().find(|p| format!("{p:?}").to_ascii_lowercase() == n || p.title().to_ascii_lowercase().replace(' ', "") == n)
     }

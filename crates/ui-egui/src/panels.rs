@@ -175,6 +175,20 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect)
         PanelKind::EssentialSound => essential_sound::show(app, ui, rect),
         PanelKind::TextToSpeech => tts::show(app, ui, rect),
         PanelKind::ProjectNotes => notes::show(app, ui, rect),
+        PanelKind::PodcastStudio => { // [podcast-studio seam]
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 6.0))));
+            for act in filmcraft_podcast_studio::ui::show(&mut child, &mut app.ui.podcast_studio) {
+                match act {
+                    filmcraft_podcast_studio::StudioUiAction::ImportMedia(p) => {
+                        if let Err(e) = app.session.execute("file.import", serde_json::json!({"paths": [p]})) {
+                            app.ui.status = e.to_string();
+                        }
+                    }
+                    filmcraft_podcast_studio::StudioUiAction::Status(msg) => app.ui.status = msg,
+                }
+            }
+            app.auto.add("podcastStudio.panel", rect, "AI & Podcast Studio");
+        }
         other => crate::dock::placeholder(ui, rect, &app.tokens, &tlf!("{panel} — coming in a later milestone", panel = crate::i18n::t(other.title()))),
     }
 }
