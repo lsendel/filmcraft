@@ -11,6 +11,10 @@ use crate::domain::{
 pub fn show(ui: &mut egui::Ui, ctrl: &mut StudioController) -> Vec<StudioUiAction> {
     ctrl.ensure_initial_health_check();
     let mut actions = ctrl.poll_events();
+    if ctrl.has_in_flight() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
+    }
 
     egui::ScrollArea::vertical()
         .id_salt("podcastStudio.scroll")
@@ -81,7 +85,7 @@ pub fn show(ui: &mut egui::Ui, ctrl: &mut StudioController) -> Vec<StudioUiActio
             if ctrl.jobs.is_empty() {
                 ui.weak("No jobs dispatched yet.");
             } else {
-                let mut import_requests: Vec<String> = Vec::new();
+                let mut import_requests: Vec<Result<String, String>> = Vec::new();
                 for job in &ctrl.jobs {
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -105,8 +109,11 @@ pub fn show(ui: &mut egui::Ui, ctrl: &mut StudioController) -> Vec<StudioUiActio
                         }
                     });
                 }
-                for path in import_requests {
-                    actions.push(StudioUiAction::ImportMedia(path));
+                for res in import_requests {
+                    match res {
+                        Ok(path) => actions.push(StudioUiAction::ImportMedia(path)),
+                        Err(e) => ctrl.last_error = Some(e),
+                    }
                 }
             }
         });

@@ -92,7 +92,7 @@ pub const SHOT_WORKFLOWS: [&str; 5] = [
     "manipulate_video",
 ];
 
-/// Validate a relative output file path (no `..`, non-empty, no control characters).
+/// Validate a relative output file path (no `..` segment, non-empty, no control chars or drive prefixes).
 pub fn validate_rel_path(path: &str, field: &str) -> Result<String, String> {
     let t = path.trim();
     if t.is_empty() {
@@ -101,8 +101,11 @@ pub fn validate_rel_path(path: &str, field: &str) -> Result<String, String> {
     if t.len() > 260 {
         return Err(format!("{field} exceeds 260 characters"));
     }
-    if t.contains("..") || t.starts_with('/') || t.starts_with('\\') {
-        return Err(format!("{field} must be a relative path inside the media folder (no '..')"));
+    if t.starts_with('/') || t.starts_with('\\') || t.contains(':') {
+        return Err(format!("{field} must be a relative path inside the media folder"));
+    }
+    if t.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(format!("{field} must not contain '..' path segments"));
     }
     if t.chars().any(|c| c.is_control()) {
         return Err(format!("{field} contains control characters"));
@@ -281,8 +284,11 @@ mod tests {
     #[test]
     fn validates_relative_paths_and_rejects_traversal() {
         assert_eq!(validate_rel_path("clips/intro.wav", "out").unwrap(), "clips/intro.wav");
+        assert_eq!(validate_rel_path("clips/take..final.wav", "out").unwrap(), "clips/take..final.wav");
         assert!(validate_rel_path("../etc/passwd", "out").is_err());
+        assert!(validate_rel_path("a/../b.wav", "out").is_err());
         assert!(validate_rel_path("/etc/passwd", "out").is_err());
+        assert!(validate_rel_path("C:\\evil.wav", "out").is_err());
         assert!(validate_rel_path("", "out").is_err());
     }
 

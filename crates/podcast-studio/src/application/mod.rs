@@ -1,10 +1,15 @@
 //! Application layer: `StudioController` holding panel draft fields, job queue,
 //! and non-blocking background dispatch so egui frame rendering never stalls on I/O.
 
-use crate::domain::{JobRecord, JobStatus, ServiceHealth, StudioTab, ToolCallSpec, extract_output_path};
+use crate::domain::{
+    JobRecord, JobStatus, ServiceHealth, StudioTab, ToolCallSpec, extract_output_path,
+    validate_rel_path,
+};
 use crate::ports::StudioBackend;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+
+const MAX_CONCURRENT_JOBS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StudioUiAction {
@@ -66,6 +71,7 @@ pub struct StudioController {
     pub jobs: Vec<JobRecord>,
     next_job_id: u64,
     health_checked: bool,
+    health_in_flight: bool,
 
     backend: Arc<dyn StudioBackend>,
     tx: Sender<WorkerEvent>,
@@ -120,6 +126,7 @@ impl Clone for StudioController {
             jobs: self.jobs.clone(),
             next_job_id: self.next_job_id,
             health_checked: false,
+            health_in_flight: false,
             backend: Arc::clone(&self.backend),
             tx,
             rx,
@@ -174,6 +181,7 @@ impl StudioController {
             jobs: Vec::new(),
             next_job_id: 1,
             health_checked: false,
+            health_in_flight: false,
             backend,
             tx,
             rx,
@@ -187,6 +195,7 @@ impl StudioController {
             match ev {
                 WorkerEvent::Health(h) => {
                     self.health = h;
+                    self.health_in_flight = false;
                 }
                 WorkerEvent::JobFinished { id, result } => {
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
@@ -214,6 +223,10 @@ impl StudioController {
         actions
     }
 
+    pub fn has_in_flight(&self) -> bool {
+        self.health_in_flight || self.jobs.iter().any(|j| j.status == JobStatus::Running)
+    }
+
     pub fn ensure_initial_health_check(&mut self) {
         if !self.health_checked {
             self.health_checked = true;
@@ -221,17 +234,25 @@ impl StudioController {
         }
     }
 
-    pub fn refresh_health(&self) {
+    pub fn refresh_health(&mut self) {
+        if self.health_in_flight {
+            return;
+        }
+        self.health_in_flight = true;
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("podcast-studio-health".into())
                 .spawn(move || {
                     let h = backend.check_health();
                     let _ = tx.send(WorkerEvent::Health(h));
-                });
+                })
+                .is_err()
+            {
+                self.health_in_flight = false;
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -247,6 +268,13 @@ impl StudioController {
                 return;
             }
         };
+        let running = self.jobs.iter().filter(|j| j.status == JobStatus::Running).count();
+        if running >= MAX_CONCURRENT_JOBS {
+            self.last_error = Some(format!(
+                "Too many studio jobs running ({running}/{MAX_CONCURRENT_JOBS}); wait for one to finish."
+            ));
+            return;
+        }
         self.last_error = None;
         let id = self.next_job_id;
         self.next_job_id = self.next_job_id.saturating_add(1);
@@ -269,12 +297,20 @@ impl StudioController {
         let tx = self.tx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name(format!("podcast-studio-job-{id}"))
                 .spawn(move || {
                     let result = backend.call_tool(&spec);
                     let _ = tx.send(WorkerEvent::JobFinished { id, result });
-                });
+                })
+            {
+                let msg = format!("Failed to start studio worker thread: {e}");
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                    j.status = JobStatus::Failed;
+                    j.detail = msg.clone();
+                }
+                self.last_error = Some(msg);
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -283,13 +319,32 @@ impl StudioController {
         }
     }
 
-    /// Resolve a relative media path to a full path on disk for FilmCraft `file.import`.
-    pub fn resolve_import_path(&self, rel: &str) -> String {
-        if let Some(dir) = self.backend.media_dir() {
-            let trimmed = dir.trim_end_matches('/');
-            format!("{trimmed}/{rel}")
-        } else {
-            rel.to_string()
+    /// Resolve and sandbox-verify a relative media path inside `PODCAST_MCP_MEDIA_DIR`
+    /// before passing it to FilmCraft `file.import`.
+    pub fn resolve_import_path(&self, rel: &str) -> Result<String, String> {
+        let safe_rel = validate_rel_path(rel, "Import path")?;
+        let base_str = self
+            .backend
+            .media_dir()
+            .ok_or_else(|| "PODCAST_MCP_MEDIA_DIR is not configured".to_string())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let base = std::path::PathBuf::from(&base_str)
+                .canonicalize()
+                .map_err(|_| "media directory does not exist".to_string())?;
+            let target = base
+                .join(&safe_rel)
+                .canonicalize()
+                .map_err(|_| format!("output file not found: {safe_rel}"))?;
+            if !target.starts_with(&base) {
+                return Err("refusing to import file outside PODCAST_MCP_MEDIA_DIR".into());
+            }
+            Ok(target.display().to_string())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let trimmed = base_str.trim_end_matches('/');
+            Ok(format!("{trimmed}/{safe_rel}"))
         }
     }
 }

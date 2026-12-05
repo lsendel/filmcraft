@@ -6,6 +6,8 @@
 //!   zero SSRF surface, zero external HTTP crate dependencies.
 //! - Reads `PODCAST_MCP_TOKEN` only from the environment or `~/Library/LaunchAgents/com.podcast-mcp.plist`
 //!   at call time; never persists tokens in `.fcproj` or UI state and redacts tokens from errors.
+//! - Validates header values against CRLF/control-char injection and bounds every line, header block,
+//!   and body read to prevent memory DoS.
 
 use crate::domain::{ServiceHealth, ToolCallSpec};
 use crate::ports::StudioBackend;
@@ -13,17 +15,22 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const PODCAST_MCP_PORT: u16 = 8787;
 const BLENDER_MCP_PORT: u16 = 9876;
 const POSTIZ_PORT: u16 = 5000;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 128;
+const MAX_HEADER_TOTAL_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub struct LoopbackMcpBackend {
     port_override: Option<u16>,
     token_override: Option<String>,
+    cached_media_dir: OnceLock<Option<String>>,
 }
 
 impl LoopbackMcpBackend {
@@ -36,6 +43,7 @@ impl LoopbackMcpBackend {
         Self {
             port_override: Some(port),
             token_override: Some(token),
+            cached_media_dir: OnceLock::new(),
         }
     }
 
@@ -65,20 +73,24 @@ impl LoopbackMcpBackend {
     }
 
     fn resolve_token(&self) -> Result<String, String> {
-        if let Some(t) = &self.token_override {
-            return Ok(t.clone());
-        }
-        if let Some(t) = std::env::var("PODCAST_MCP_TOKEN")
+        let raw = if let Some(t) = &self.token_override {
+            t.clone()
+        } else if let Some(t) = std::env::var("PODCAST_MCP_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            return Ok(t);
-        }
-        if let Some(t) = Self::load_plist_env("PODCAST_MCP_TOKEN") {
-            return Ok(t);
-        }
-        Err("PODCAST_MCP_TOKEN not found in environment or ~/Library/LaunchAgents/com.podcast-mcp.plist".into())
+            t
+        } else if let Some(t) = Self::load_plist_env("PODCAST_MCP_TOKEN") {
+            t
+        } else {
+            return Err(
+                "PODCAST_MCP_TOKEN not found in environment or ~/Library/LaunchAgents/com.podcast-mcp.plist"
+                    .into(),
+            );
+        };
+        validate_header_token(&raw)?;
+        Ok(raw)
     }
 
     fn post_jsonrpc(
@@ -87,6 +99,11 @@ impl LoopbackMcpBackend {
         session_id: Option<&str>,
         payload: &Value,
     ) -> Result<(u16, Option<String>, String), String> {
+        validate_header_token(token)?;
+        if let Some(sid) = session_id {
+            validate_header_value(sid, "Mcp-Session-Id")?;
+        }
+
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
             .map_err(|_| format!("podcast-mcp is not reachable on 127.0.0.1:{port}"))?;
@@ -109,10 +126,8 @@ impl LoopbackMcpBackend {
             .map_err(|e| format!("write error: {}", e.to_string().replace(token, "<token>")))?;
 
         let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .map_err(|e| format!("read error: {}", e.to_string().replace(token, "<token>")))?;
+        let status_line = read_line_bounded(&mut reader, MAX_LINE_BYTES)
+            .map_err(|e| e.replace(token, "<token>"))?;
         let status_code = status_line
             .split_whitespace()
             .nth(1)
@@ -122,42 +137,64 @@ impl LoopbackMcpBackend {
         let mut resp_session: Option<String> = None;
         let mut is_chunked = false;
         let mut content_length: Option<usize> = None;
+        let mut header_count = 0usize;
+        let mut header_bytes = 0usize;
         loop {
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("header read error: {e}"))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            let line = read_line_bounded(&mut reader, MAX_LINE_BYTES)?;
+            if line.is_empty() || line == "\r\n" || line == "\n" {
                 break;
+            }
+            header_count += 1;
+            header_bytes = header_bytes.saturating_add(line.len());
+            if header_count > MAX_HEADERS || header_bytes > MAX_HEADER_TOTAL_BYTES {
+                return Err("HTTP response headers exceeded safety limit".into());
             }
             if let Some((k, v)) = line.split_once(':') {
                 let kl = k.trim().to_ascii_lowercase();
                 let vt = v.trim();
                 if kl == "mcp-session-id" && !vt.is_empty() {
+                    validate_header_value(vt, "Mcp-Session-Id")?;
                     resp_session = Some(vt.to_string());
                 } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
                     is_chunked = true;
                 } else if kl == "content-length" {
-                    content_length = vt.parse::<usize>().ok();
+                    let cl = vt
+                        .parse::<usize>()
+                        .map_err(|_| "malformed Content-Length header".to_string())?;
+                    if cl > MAX_HTTP_BODY_BYTES {
+                        return Err("podcast-mcp response exceeded 8 MiB limit".into());
+                    }
+                    content_length = Some(cl);
                 }
             }
+        }
+
+        // 204 No Content / 304 Not Modified have no body
+        if status_code == 204 || status_code == 304 {
+            return Ok((status_code, resp_session, String::new()));
         }
 
         let raw_body = if is_chunked {
             read_chunked_body(&mut reader, MAX_HTTP_BODY_BYTES)?
         } else if let Some(cl) = content_length {
-            let cap = cl.min(MAX_HTTP_BODY_BYTES);
-            let mut buf = vec![0u8; cap];
+            let mut buf = Vec::new();
             reader
-                .read_exact(&mut buf)
+                .take(cl as u64)
+                .read_to_end(&mut buf)
                 .map_err(|e| format!("body read error: {e}"))?;
+            if buf.len() != cl {
+                return Err("truncated HTTP body from podcast-mcp".into());
+            }
             String::from_utf8_lossy(&buf).into_owned()
         } else {
             let mut buf = Vec::new();
             reader
-                .take(MAX_HTTP_BODY_BYTES as u64)
+                .take((MAX_HTTP_BODY_BYTES + 1) as u64)
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("body read error: {e}"))?;
+            if buf.len() > MAX_HTTP_BODY_BYTES {
+                return Err("podcast-mcp response exceeded 8 MiB limit".into());
+            }
             String::from_utf8_lossy(&buf).into_owned()
         };
 
@@ -165,14 +202,43 @@ impl LoopbackMcpBackend {
     }
 }
 
+fn validate_header_token(token: &str) -> Result<(), String> {
+    if token.is_empty() || token.len() > 512 {
+        return Err("invalid authentication token length".into());
+    }
+    if token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("authentication token contains invalid control or whitespace characters".into());
+    }
+    Ok(())
+}
+
+fn validate_header_value(val: &str, name: &str) -> Result<(), String> {
+    if val.is_empty() || val.len() > 512 {
+        return Err(format!("invalid {name} header length"));
+    }
+    if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("{name} header contains control characters"));
+    }
+    Ok(())
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| format!("read error: {e}"))?;
+    if n > max_bytes {
+        return Err("HTTP response line exceeded 8 KiB safety limit".into());
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| format!("chunk header error: {e}"))?;
-        if n == 0 {
+        let size_line = read_line_bounded(reader, MAX_LINE_BYTES)?;
+        if size_line.is_empty() {
             break;
         }
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
@@ -184,13 +250,16 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Str
         if out.len().saturating_add(chunk_len) > max_bytes {
             return Err("podcast-mcp response exceeded 8 MiB limit".into());
         }
-        let mut chunk = vec![0u8; chunk_len];
+        let mut chunk = Vec::new();
         reader
-            .read_exact(&mut chunk)
+            .take(chunk_len as u64)
+            .read_to_end(&mut chunk)
             .map_err(|e| format!("chunk body error: {e}"))?;
+        if chunk.len() != chunk_len {
+            return Err("truncated chunked body from podcast-mcp".into());
+        }
         out.extend_from_slice(&chunk);
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf);
+        let _ = read_line_bounded(reader, MAX_LINE_BYTES)?;
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
@@ -217,6 +286,8 @@ fn extract_jsonrpc_value(raw: &str) -> Result<Value, String> {
 
 impl StudioBackend for LoopbackMcpBackend {
     fn check_health(&self) -> ServiceHealth {
+        // Warm cached_media_dir on the background health thread so UI thread never touches plist I/O.
+        let _ = self.media_dir();
         ServiceHealth {
             podcast_mcp: Self::probe_port(self.mcp_port()),
             blender_mcp: Self::probe_port(BLENDER_MCP_PORT),
@@ -225,10 +296,14 @@ impl StudioBackend for LoopbackMcpBackend {
     }
 
     fn media_dir(&self) -> Option<String> {
-        std::env::var("PODCAST_MCP_MEDIA_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Self::load_plist_env("PODCAST_MCP_MEDIA_DIR"))
+        self.cached_media_dir
+            .get_or_init(|| {
+                std::env::var("PODCAST_MCP_MEDIA_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| Self::load_plist_env("PODCAST_MCP_MEDIA_DIR"))
+            })
+            .clone()
     }
 
     fn call_tool(&self, spec: &ToolCallSpec) -> Result<Value, String> {
@@ -250,7 +325,7 @@ impl StudioBackend for LoopbackMcpBackend {
         if code == 401 || code == 403 {
             return Err("podcast-mcp rejected authentication token (401/403)".into());
         }
-        if code >= 400 {
+        if !(200..300).contains(&code) {
             return Err(format!("podcast-mcp initialize failed with HTTP {code}"));
         }
 
@@ -271,7 +346,7 @@ impl StudioBackend for LoopbackMcpBackend {
             }
         });
         let (code2, _, body2) = Self::post_jsonrpc(port, &token, session_id.as_deref(), &call_req)?;
-        if code2 >= 400 {
+        if !(200..300).contains(&code2) {
             return Err(format!("podcast-mcp tools/call returned HTTP {code2}"));
         }
         let rpc = extract_jsonrpc_value(&body2)?;
@@ -311,6 +386,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_crlf_injection_in_token_and_session() {
+        assert!(validate_header_token("good_token-123").is_ok());
+        assert!(validate_header_token("bad\r\nX-Evil: 1").is_err());
+        assert!(validate_header_token("has space").is_err());
+        assert!(validate_header_value("sess-1", "Mcp-Session-Id").is_ok());
+        assert!(validate_header_value("sess\r\ninject", "Mcp-Session-Id").is_err());
+    }
+
+    #[test]
+    fn read_line_bounded_rejects_oversized_lines() {
+        let long = "a".repeat(200);
+        let mut cursor = std::io::Cursor::new(long.as_bytes());
+        assert!(read_line_bounded(&mut cursor, 64).is_err());
+    }
+
+    #[test]
     fn loopback_mcp_handshake_and_tool_call() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -332,15 +423,15 @@ mod tests {
                 let mut body = vec![0u8; cl];
                 if cl > 0 { let _ = r.read_exact(&mut body); }
                 let body_s = String::from_utf8_lossy(&body);
-                let resp_body = if body_s.contains("\"initialize\"") {
-                    json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}).to_string()
+                let (code, resp_body) = if body_s.contains("\"initialize\"") {
+                    ("200 OK", json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}).to_string())
                 } else if body_s.contains("notifications/initialized") {
-                    String::new()
+                    ("204 No Content", String::new())
                 } else {
-                    json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"output\":\"music/intro.wav\"}"}]}}).to_string()
+                    ("200 OK", json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"output\":\"music/intro.wav\"}"}]}}).to_string())
                 };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
                 let _ = s.write_all(reply.as_bytes());
