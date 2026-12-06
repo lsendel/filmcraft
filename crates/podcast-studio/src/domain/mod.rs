@@ -509,6 +509,15 @@ pub fn build_inspect_project_tree(project_dir: &str) -> Result<ToolCallSpec, Str
     })
 }
 
+pub fn build_rebuild_stale(project_dir: &str) -> Result<ToolCallSpec, String> {
+    let dir = validate_rel_path(project_dir, "Project folder")?;
+    Ok(ToolCallSpec {
+        tool: "rebuild_stale".into(),
+        arguments: json!({ "project_dir": dir, "keep_take": true }),
+        label: format!("Rebuild Stale: {dir}"),
+    })
+}
+
 pub fn build_regenerate_asset(
     path: &str,
     prompt: &str,
@@ -597,5 +606,10 @@ mod tests {
         let reg = build_regenerate_asset("tiger_we_are_here/line5.wav", "We are here now!", "bold", "Puck").unwrap();
         assert_eq!(reg.tool, "regenerate_asset");
         assert_eq!(reg.arguments["keep_take"], true);
+
+        let rb = build_rebuild_stale("tiger_we_are_here").unwrap();
+        assert_eq!(rb.tool, "rebuild_stale");
+        assert_eq!(rb.arguments["project_dir"], "tiger_we_are_here");
+        assert_eq!(rb.arguments["keep_take"], true);
     }
 }

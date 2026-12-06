@@ -5,8 +5,8 @@ use crate::domain::{
     BRAND_PRESETS, JobStatus, MOTION_TEMPLATES, PLATFORM_PRESETS, SHOT_WORKFLOWS, StudioTab,
     TreeItem, build_auto_reframe, build_caption_overlay_prores, build_character_pack,
     build_coordinate_shot, build_denoise_voice, build_generate_music, build_inspect_project_tree,
-    build_motion_graphic, build_publish_dry_run, build_regenerate_asset, build_research_brief,
-    build_tts_gemini, format_timecode,
+    build_motion_graphic, build_publish_dry_run, build_rebuild_stale, build_regenerate_asset,
+    build_research_brief, build_tts_gemini, format_timecode,
 };
 
 pub fn show(ui: &mut egui::Ui, ctrl: &mut StudioController) -> Vec<StudioUiAction> {
@@ -368,6 +368,14 @@ fn show_project_tree_tab(
             egui::Color32::from_rgb(235, 175, 60),
             format!("● Stale: {}", tree.stale_count),
         );
+        if tree.stale_count > 0
+            && ui
+                .button(format!("Rebuild Stale ({})", tree.stale_count))
+                .clicked()
+        {
+            let spec = build_rebuild_stale(&ctrl.tree_project_dir);
+            ctrl.dispatch(spec);
+        }
     });
     ui.add_space(4.0);
 

@@ -262,7 +262,7 @@ impl StudioController {
                     if let Some(td) = parsed_tree {
                         self.tree_data = Some(td);
                     }
-                    if finished_tool.as_deref() == Some("regenerate_asset") {
+                    if matches!(finished_tool.as_deref(), Some("regenerate_asset" | "rebuild_stale")) {
                         let dir = self.tree_project_dir.clone();
                         self.dispatch(build_inspect_project_tree(&dir));
                     }
