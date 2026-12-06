@@ -12,15 +12,17 @@ pub enum StudioTab {
     VisualsReframe,
     CartoonShotDirector,
     ExportPublish,
+    ProjectTree,
 }
 
 impl StudioTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ResearchBeats,
         Self::AiAudio,
         Self::VisualsReframe,
         Self::CartoonShotDirector,
         Self::ExportPublish,
+        Self::ProjectTree,
     ];
 
     pub fn label(self) -> &'static str {
@@ -30,6 +32,7 @@ impl StudioTab {
             Self::VisualsReframe => "Visuals & Reframe",
             Self::CartoonShotDirector => "Cartoon & 3D",
             Self::ExportPublish => "Export & Publish",
+            Self::ProjectTree => "Project Tree",
         }
     }
 
@@ -40,6 +43,7 @@ impl StudioTab {
             Self::VisualsReframe => "podcastStudio.tab.visuals",
             Self::CartoonShotDirector => "podcastStudio.tab.cartoon3d",
             Self::ExportPublish => "podcastStudio.tab.export",
+            Self::ProjectTree => "podcastStudio.tab.tree",
         }
     }
 }
@@ -332,6 +336,203 @@ pub fn extract_output_path(result: &Value) -> Option<String> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeItem {
+    pub output: String,
+    pub tool: String,
+    pub model: String,
+    pub prompt: String,
+    pub style: String,
+    pub voice: String,
+    pub track: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub status: String,
+    pub stale_reason: Option<String>,
+    pub takes_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeAct {
+    pub name: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub items: Vec<TreeItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeData {
+    pub project_dir: String,
+    pub fps: u32,
+    pub duration_s: f64,
+    pub total_frames: u32,
+    pub fresh_count: usize,
+    pub stale_count: usize,
+    pub acts: Vec<TreeAct>,
+    pub spanning: Vec<TreeItem>,
+}
+
+pub fn format_timecode(sec: f64) -> String {
+    let clamped = if sec.is_finite() && sec > 0.0 { sec } else { 0.0 };
+    let total_tenths = (clamped * 10.0).round() as u64;
+    let mins = total_tenths / 600;
+    let rem_tenths = total_tenths % 600;
+    let whole_s = rem_tenths / 10;
+    let tenths = rem_tenths % 10;
+    format!("{mins:02}:{whole_s:02}.{tenths}")
+}
+
+fn parse_tree_item(v: &Value) -> Option<TreeItem> {
+    let output = v.get("output").and_then(Value::as_str)?.to_string();
+    let tf = v.get("timeframe");
+    let start_s = tf
+        .and_then(|t| t.get("start_s"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let end_s = tf
+        .and_then(|t| t.get("end_s"))
+        .and_then(Value::as_f64)
+        .or_else(|| v.get("duration_s").and_then(Value::as_f64))
+        .unwrap_or(start_s);
+    Some(TreeItem {
+        output,
+        tool: v
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        model: v
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        prompt: v
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        style: v
+            .get("style")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        voice: v
+            .get("voice")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        track: tf
+            .and_then(|t| t.get("track"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        start_s,
+        end_s,
+        status: v
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("fresh")
+            .to_string(),
+        stale_reason: v
+            .get("stale_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        takes_count: v
+            .get("takes")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+    })
+}
+
+pub fn parse_tree_response(val: &Value) -> Result<TreeData, String> {
+    let project_dir = val
+        .get("project_dir")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "inspect_project_tree response missing project_dir".to_string())?
+        .to_string();
+    let fps = val.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32;
+    let duration_s = val.get("duration_s").and_then(Value::as_f64).unwrap_or(60.0);
+    let total_frames = val
+        .get("total_frames")
+        .and_then(Value::as_u64)
+        .unwrap_or((duration_s * f64::from(fps)).round() as u64) as u32;
+    let fresh_count = val.get("fresh_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let stale_count = val.get("stale_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+    let mut acts = Vec::new();
+    if let Some(arr) = val.get("acts").and_then(Value::as_array) {
+        for a in arr {
+            let name = a
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Act")
+                .to_string();
+            let start_s = a.get("start_s").and_then(Value::as_f64).unwrap_or(0.0);
+            let end_s = a.get("end_s").and_then(Value::as_f64).unwrap_or(start_s);
+            let items = a
+                .get("assets")
+                .and_then(Value::as_array)
+                .map(|xs| xs.iter().filter_map(parse_tree_item).collect())
+                .unwrap_or_default();
+            acts.push(TreeAct {
+                name,
+                start_s,
+                end_s,
+                items,
+            });
+        }
+    }
+    let spanning = val
+        .get("spanning_assets")
+        .and_then(Value::as_array)
+        .map(|xs| xs.iter().filter_map(parse_tree_item).collect())
+        .unwrap_or_default();
+
+    Ok(TreeData {
+        project_dir,
+        fps,
+        duration_s,
+        total_frames,
+        fresh_count,
+        stale_count,
+        acts,
+        spanning,
+    })
+}
+
+pub fn build_inspect_project_tree(project_dir: &str) -> Result<ToolCallSpec, String> {
+    let dir = validate_rel_path(project_dir, "Project folder")?;
+    Ok(ToolCallSpec {
+        tool: "inspect_project_tree".into(),
+        arguments: json!({ "project_dir": dir, "write_html": true }),
+        label: format!("Load Tree: {dir}"),
+    })
+}
+
+pub fn build_regenerate_asset(
+    path: &str,
+    prompt: &str,
+    style: &str,
+    voice: &str,
+) -> Result<ToolCallSpec, String> {
+    let p = validate_rel_path(path, "Asset path")?;
+    let mut args = json!({ "path": p, "keep_take": true });
+    if !prompt.trim().is_empty() {
+        args["prompt"] = json!(prompt.trim());
+    }
+    if !style.trim().is_empty() {
+        args["style"] = json!(style.trim());
+    }
+    if !voice.trim().is_empty() {
+        args["voice"] = json!(voice.trim());
+    }
+    Ok(ToolCallSpec {
+        tool: "regenerate_asset".into(),
+        arguments: args,
+        label: format!("Regenerate: {p}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +562,40 @@ mod tests {
         assert_eq!(p.arguments["platform"], "youtube");
         assert_eq!(p.arguments["content"], "Senior care tips");
         assert_eq!(p.arguments["title"], "Senior care tips");
+    }
+
+    #[test]
+    fn parses_project_tree_and_builds_regen_spec() {
+        assert_eq!(format_timecode(54.5), "00:54.5");
+        let raw = json!({
+            "project_dir": "tiger_we_are_here",
+            "fps": 24,
+            "duration_s": 60.0,
+            "total_frames": 1440,
+            "fresh_count": 2,
+            "stale_count": 1,
+            "acts": [{
+                "name": "Finale",
+                "start_s": 54.5,
+                "end_s": 56.96,
+                "assets": [{
+                    "output": "tiger_we_are_here/line5.wav",
+                    "tool": "tts_segment",
+                    "model": "gemini-3.8-flash-tts",
+                    "prompt": "We are here!",
+                    "voice": "Puck",
+                    "status": "fresh",
+                    "timeframe": {"start_s": 54.5, "end_s": 56.96, "track": "A1"},
+                    "takes": []
+                }]
+            }],
+            "spanning_assets": []
+        });
+        let td = parse_tree_response(&raw).unwrap();
+        assert_eq!(td.acts.len(), 1);
+        assert_eq!(td.acts[0].items[0].prompt, "We are here!");
+        let reg = build_regenerate_asset("tiger_we_are_here/line5.wav", "We are here now!", "bold", "Puck").unwrap();
+        assert_eq!(reg.tool, "regenerate_asset");
+        assert_eq!(reg.arguments["keep_take"], true);
     }
 }

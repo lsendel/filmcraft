@@ -2,8 +2,8 @@
 //! and non-blocking background dispatch so egui frame rendering never stalls on I/O.
 
 use crate::domain::{
-    JobRecord, JobStatus, ServiceHealth, StudioTab, ToolCallSpec, extract_output_path,
-    validate_rel_path,
+    JobRecord, JobStatus, ServiceHealth, StudioTab, ToolCallSpec, TreeData, TreeItem,
+    build_inspect_project_tree, extract_output_path, parse_tree_response, validate_rel_path,
 };
 use crate::ports::StudioBackend;
 use std::sync::Arc;
@@ -11,10 +11,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 const MAX_CONCURRENT_JOBS: usize = 4;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum StudioUiAction {
     /// Ask FilmCraft to import a generated media file into the active project bin.
     ImportMedia(String),
+    /// Seek FilmCraft's active sequence playhead to the given time in seconds.
+    SeekPlayhead(f64),
     /// Show a brief status message in FilmCraft's status bar.
     Status(String),
 }
@@ -69,6 +71,14 @@ pub struct StudioController {
     pub publish_media: String,
     pub publish_caption: String,
     pub publish_channel: String,
+
+    // Tab 6: Project Tree & Prompt Provenance
+    pub tree_project_dir: String,
+    pub tree_data: Option<TreeData>,
+    pub selected_tree_asset: Option<String>,
+    pub regen_prompt: String,
+    pub regen_style: String,
+    pub regen_voice: String,
 
     pub health: ServiceHealth,
     pub last_error: Option<String>,
@@ -129,6 +139,12 @@ impl Clone for StudioController {
             publish_media: self.publish_media.clone(),
             publish_caption: self.publish_caption.clone(),
             publish_channel: self.publish_channel.clone(),
+            tree_project_dir: self.tree_project_dir.clone(),
+            tree_data: self.tree_data.clone(),
+            selected_tree_asset: self.selected_tree_asset.clone(),
+            regen_prompt: self.regen_prompt.clone(),
+            regen_style: self.regen_style.clone(),
+            regen_voice: self.regen_voice.clone(),
             health: self.health,
             last_error: self.last_error.clone(),
             jobs: self.jobs.clone(),
@@ -188,6 +204,12 @@ impl StudioController {
             publish_media: "exports/short_9x16.mp4".into(),
             publish_caption: String::new(),
             publish_channel: "youtube".into(),
+            tree_project_dir: "tiger_we_are_here".into(),
+            tree_data: None,
+            selected_tree_asset: None,
+            regen_prompt: String::new(),
+            regen_style: String::new(),
+            regen_voice: String::new(),
             health: ServiceHealth::default(),
             last_error: None,
             jobs: Vec::new(),
@@ -210,6 +232,8 @@ impl StudioController {
                     self.health_in_flight = false;
                 }
                 WorkerEvent::JobFinished { id, result } => {
+                    let mut finished_tool: Option<String> = None;
+                    let mut parsed_tree: Option<TreeData> = None;
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                         match result {
                             Ok(val) => {
@@ -217,6 +241,12 @@ impl StudioController {
                                 job.output_path = extract_output_path(&val);
                                 job.detail = serde_json::to_string_pretty(&val)
                                     .unwrap_or_else(|_| "ok".into());
+                                finished_tool = Some(job.tool.clone());
+                                if job.tool == "inspect_project_tree" {
+                                    if let Ok(td) = parse_tree_response(&val) {
+                                        parsed_tree = Some(td);
+                                    }
+                                }
                                 actions.push(StudioUiAction::Status(format!(
                                     "Podcast Studio: {} finished",
                                     job.summary
@@ -229,10 +259,24 @@ impl StudioController {
                             }
                         }
                     }
+                    if let Some(td) = parsed_tree {
+                        self.tree_data = Some(td);
+                    }
+                    if finished_tool.as_deref() == Some("regenerate_asset") {
+                        let dir = self.tree_project_dir.clone();
+                        self.dispatch(build_inspect_project_tree(&dir));
+                    }
                 }
             }
         }
         actions
+    }
+
+    pub fn select_tree_item(&mut self, item: &TreeItem) {
+        self.selected_tree_asset = Some(item.output.clone());
+        self.regen_prompt = item.prompt.clone();
+        self.regen_style = item.style.clone();
+        self.regen_voice = item.voice.clone();
     }
 
     pub fn has_in_flight(&self) -> bool {

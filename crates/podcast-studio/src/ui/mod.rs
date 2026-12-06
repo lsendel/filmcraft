@@ -3,9 +3,10 @@
 use crate::application::{StudioController, StudioUiAction};
 use crate::domain::{
     BRAND_PRESETS, JobStatus, MOTION_TEMPLATES, PLATFORM_PRESETS, SHOT_WORKFLOWS, StudioTab,
-    build_auto_reframe, build_caption_overlay_prores, build_character_pack,
-    build_coordinate_shot, build_denoise_voice, build_generate_music, build_motion_graphic,
-    build_publish_dry_run, build_research_brief, build_tts_gemini,
+    TreeItem, build_auto_reframe, build_caption_overlay_prores, build_character_pack,
+    build_coordinate_shot, build_denoise_voice, build_generate_music, build_inspect_project_tree,
+    build_motion_graphic, build_publish_dry_run, build_regenerate_asset, build_research_brief,
+    build_tts_gemini, format_timecode,
 };
 
 pub fn show(ui: &mut egui::Ui, ctrl: &mut StudioController) -> Vec<StudioUiAction> {
@@ -77,6 +78,7 @@ pub fn show(ui: &mut egui::Ui, ctrl: &mut StudioController) -> Vec<StudioUiActio
                 StudioTab::VisualsReframe => show_visuals_tab(ui, ctrl),
                 StudioTab::CartoonShotDirector => show_cartoon_3d_tab(ui, ctrl),
                 StudioTab::ExportPublish => show_export_tab(ui, ctrl),
+                StudioTab::ProjectTree => show_project_tree_tab(ui, ctrl, &mut actions),
             }
 
             ui.add_space(8.0);
@@ -328,5 +330,165 @@ fn show_export_tab(ui: &mut egui::Ui, ctrl: &mut StudioController) {
     if ui.button("Preview Publish (Dry-Run)").clicked() {
         let spec = build_publish_dry_run(&ctrl.publish_media, &ctrl.publish_caption, &ctrl.publish_channel, &ctrl.preset);
         ctrl.dispatch(spec);
+    }
+}
+
+fn show_project_tree_tab(
+    ui: &mut egui::Ui,
+    ctrl: &mut StudioController,
+    actions: &mut Vec<StudioUiAction>,
+) {
+    ui.strong("Project Timeframe Tree & Prompt Provenance");
+    ui.horizontal(|ui| {
+        ui.label("Project:");
+        ui.text_edit_singleline(&mut ctrl.tree_project_dir);
+        if ui.button("Load Tree").clicked() {
+            let spec = build_inspect_project_tree(&ctrl.tree_project_dir);
+            ctrl.dispatch(spec);
+        }
+    });
+
+    let Some(tree) = ctrl.tree_data.clone() else {
+        ui.weak("Click 'Load Tree' to inspect Acts, timeframes, prompts, and fresh/stale dependencies.");
+        return;
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.small(format!(
+            "{} ({}f @ {}fps)",
+            format_timecode(tree.duration_s),
+            tree.total_frames,
+            tree.fps
+        ));
+        ui.colored_label(
+            egui::Color32::from_rgb(80, 200, 120),
+            format!("● Fresh: {}", tree.fresh_count),
+        );
+        ui.colored_label(
+            egui::Color32::from_rgb(235, 175, 60),
+            format!("● Stale: {}", tree.stale_count),
+        );
+    });
+    ui.add_space(4.0);
+
+    let mut picked: Option<TreeItem> = None;
+    let selected_path = ctrl.selected_tree_asset.clone();
+
+    let mut draw_item_row = |ui: &mut egui::Ui, item: &TreeItem| {
+        let short = item
+            .output
+            .rsplit('/')
+            .next()
+            .unwrap_or(item.output.as_str());
+        let is_sel = selected_path.as_deref() == Some(item.output.as_str());
+        let dot_col = if item.status == "fresh" {
+            egui::Color32::from_rgb(80, 200, 120)
+        } else {
+            egui::Color32::from_rgb(235, 175, 60)
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(dot_col, "●");
+            let range = format!(
+                "[{}–{}]",
+                format_timecode(item.start_s),
+                format_timecode(item.end_s)
+            );
+            let track = if item.track.is_empty() {
+                String::new()
+            } else {
+                format!("{} ", item.track)
+            };
+            if ui
+                .selectable_label(is_sel, format!("{track}{range} {short}"))
+                .clicked()
+            {
+                picked = Some(item.clone());
+            }
+            if ui.small_button("Seek").clicked() {
+                actions.push(StudioUiAction::SeekPlayhead(item.start_s));
+                picked = Some(item.clone());
+            }
+        });
+    };
+
+    for act in &tree.acts {
+        let hdr = format!(
+            "{} [{}–{}]",
+            act.name,
+            format_timecode(act.start_s),
+            format_timecode(act.end_s)
+        );
+        egui::CollapsingHeader::new(hdr)
+            .default_open(true)
+            .show(ui, |ui| {
+                for item in &act.items {
+                    draw_item_row(ui, item);
+                }
+            });
+    }
+
+    if !tree.spanning.is_empty() {
+        egui::CollapsingHeader::new("Spanning & Master Layers")
+            .default_open(false)
+            .show(ui, |ui| {
+                for item in &tree.spanning {
+                    draw_item_row(ui, item);
+                }
+            });
+    }
+
+    if let Some(item) = picked {
+        ctrl.select_tree_item(&item);
+    }
+
+    if let Some(sel_path) = ctrl.selected_tree_asset.clone() {
+        let sel_item = tree
+            .acts
+            .iter()
+            .flat_map(|a| a.items.iter())
+            .chain(tree.spanning.iter())
+            .find(|i| i.output == sel_path);
+
+        if let Some(item) = sel_item {
+            ui.separator();
+            ui.strong(format!("Inspector: {}", item.output));
+            ui.small(format!(
+                "Tool: {} · Model: {} · Takes: {}",
+                item.tool,
+                if item.model.is_empty() { "—" } else { &item.model },
+                item.takes_count
+            ));
+            if let Some(reason) = &item.stale_reason {
+                ui.colored_label(
+                    egui::Color32::from_rgb(235, 175, 60),
+                    format!("Stale: {reason}"),
+                );
+            }
+            ui.label("Prompt / Script:");
+            ui.text_edit_multiline(&mut ctrl.regen_prompt);
+            ui.horizontal(|ui| {
+                ui.label("Voice:");
+                ui.text_edit_singleline(&mut ctrl.regen_voice);
+                ui.label("Style:");
+                ui.text_edit_singleline(&mut ctrl.regen_style);
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Regenerate (Save Take)").clicked() {
+                    let spec = build_regenerate_asset(
+                        &sel_path,
+                        &ctrl.regen_prompt,
+                        &ctrl.regen_style,
+                        &ctrl.regen_voice,
+                    );
+                    ctrl.dispatch(spec);
+                }
+                if ui.small_button("Import to Project").clicked() {
+                    match ctrl.resolve_import_path(&sel_path) {
+                        Ok(full) => actions.push(StudioUiAction::ImportMedia(full)),
+                        Err(e) => ctrl.last_error = Some(e),
+                    }
+                }
+            });
+        }
     }
 }

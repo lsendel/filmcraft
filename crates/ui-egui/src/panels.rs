@@ -184,6 +184,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect)
                             app.ui.status = e.to_string();
                         }
                     }
+                    filmcraft_podcast_studio::StudioUiAction::SeekPlayhead(secs) => { // [podcast-studio seam]
+                        if let Err(e) = app.session.execute("playhead.set", serde_json::json!({"seconds": secs})) {
+                            app.ui.status = e.to_string();
+                        }
+                    }
                     filmcraft_podcast_studio::StudioUiAction::Status(msg) => app.ui.status = msg,
                 }
             }
