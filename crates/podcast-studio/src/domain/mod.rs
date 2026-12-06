@@ -336,6 +336,13 @@ pub fn extract_output_path(result: &Value) -> Option<String> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakeEntry {
+    pub take: u32,
+    pub prompt: String,
+    pub sha256_short: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeItem {
     pub output: String,
@@ -350,6 +357,7 @@ pub struct TreeItem {
     pub status: String,
     pub stale_reason: Option<String>,
     pub takes_count: usize,
+    pub takes: Vec<TakeEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -441,6 +449,29 @@ fn parse_tree_item(v: &Value) -> Option<TreeItem> {
             .get("takes")
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
+        takes: v
+            .get("takes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        let take = t.get("take").and_then(Value::as_u64)? as u32;
+                        let prompt = t
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let sha = t.get("sha256").and_then(Value::as_str).unwrap_or("");
+                        let sha256_short: String = sha.chars().take(8).collect();
+                        Some(TakeEntry {
+                            take,
+                            prompt,
+                            sha256_short,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -515,6 +546,18 @@ pub fn build_rebuild_stale(project_dir: &str) -> Result<ToolCallSpec, String> {
         tool: "rebuild_stale".into(),
         arguments: json!({ "project_dir": dir, "keep_take": true }),
         label: format!("Rebuild Stale: {dir}"),
+    })
+}
+
+pub fn build_restore_take(path: &str, take: u32) -> Result<ToolCallSpec, String> {
+    if take == 0 {
+        return Err("Take number must be >= 1".into());
+    }
+    let p = validate_rel_path(path, "Asset path")?;
+    Ok(ToolCallSpec {
+        tool: "restore_take".into(),
+        arguments: json!({ "path": p, "take": take, "keep_current": true }),
+        label: format!("Restore v{take:03}: {p}"),
     })
 }
 
@@ -595,7 +638,7 @@ mod tests {
                     "voice": "Puck",
                     "status": "fresh",
                     "timeframe": {"start_s": 54.5, "end_s": 56.96, "track": "A1"},
-                    "takes": []
+                    "takes": [{"take": 1, "prompt": "Original take", "sha256": "abcdef1234567890"}]
                 }]
             }],
             "spanning_assets": []
@@ -603,6 +646,9 @@ mod tests {
         let td = parse_tree_response(&raw).unwrap();
         assert_eq!(td.acts.len(), 1);
         assert_eq!(td.acts[0].items[0].prompt, "We are here!");
+        assert_eq!(td.acts[0].items[0].takes.len(), 1);
+        assert_eq!(td.acts[0].items[0].takes[0].take, 1);
+        assert_eq!(td.acts[0].items[0].takes[0].sha256_short, "abcdef12");
         let reg = build_regenerate_asset("tiger_we_are_here/line5.wav", "We are here now!", "bold", "Puck").unwrap();
         assert_eq!(reg.tool, "regenerate_asset");
         assert_eq!(reg.arguments["keep_take"], true);
@@ -611,5 +657,10 @@ mod tests {
         assert_eq!(rb.tool, "rebuild_stale");
         assert_eq!(rb.arguments["project_dir"], "tiger_we_are_here");
         assert_eq!(rb.arguments["keep_take"], true);
+
+        let rt = build_restore_take("tiger_we_are_here/line5.wav", 1).unwrap();
+        assert_eq!(rt.tool, "restore_take");
+        assert_eq!(rt.arguments["take"], 1);
+        assert!(build_restore_take("tiger_we_are_here/line5.wav", 0).is_err());
     }
 }

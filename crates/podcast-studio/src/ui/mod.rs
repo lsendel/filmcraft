@@ -6,7 +6,7 @@ use crate::domain::{
     TreeItem, build_auto_reframe, build_caption_overlay_prores, build_character_pack,
     build_coordinate_shot, build_denoise_voice, build_generate_music, build_inspect_project_tree,
     build_motion_graphic, build_publish_dry_run, build_rebuild_stale, build_regenerate_asset,
-    build_research_brief, build_tts_gemini, format_timecode,
+    build_research_brief, build_restore_take, build_tts_gemini, format_timecode,
 };
 
 pub fn show(ui: &mut egui::Ui, ctrl: &mut StudioController) -> Vec<StudioUiAction> {
@@ -466,6 +466,26 @@ fn show_project_tree_tab(
                 if item.model.is_empty() { "—" } else { &item.model },
                 item.takes_count
             ));
+            if !item.takes.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("Takes:");
+                    for t in &item.takes {
+                        let tip = if t.prompt.is_empty() {
+                            format!("sha256: {}", t.sha256_short)
+                        } else {
+                            format!("{} ({})", t.prompt, t.sha256_short)
+                        };
+                        if ui
+                            .small_button(format!("Restore v{:03}", t.take))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            let spec = build_restore_take(&sel_path, t.take);
+                            ctrl.dispatch(spec);
+                        }
+                    }
+                });
+            }
             if let Some(reason) = &item.stale_reason {
                 ui.colored_label(
                     egui::Color32::from_rgb(235, 175, 60),
